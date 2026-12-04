@@ -1,20 +1,47 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex,nofollow"><link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon-192-v2.png"><link rel="apple-touch-icon" href="apple-touch-icon.png"><style>body{margin:0;padding-top:env(safe-area-inset-top,0px)}</style></head><body><script>
 /* Local stand-in for claude.use("db"): posts from data/*.json, marks in this phone's storage. */
 (function(){
-  const KEY="lifeshelf.marks.v1";
-  const read=()=>{try{return JSON.parse(localStorage.getItem(KEY))||{items:{},days:{}}}catch(e){return{items:{},days:{}}}};
+  /* Marks live in this phone's storage AND in the cloud (Cloudflare Worker + KV), so a storage wipe can't lose them.
+     On open: send this phone's copy, get back the merged copy. On every change: save here, then send (newest change wins). */
+  const KEY="lifeshelf.marks.v1",SYNC="https://life-shelf-sync.gatiman-logistics.workers.dev/marks",TOKEN="32NIKEw6ZgNpgo0NeP9zrwH3MsR1OyjS";
+  const blank=()=>({items:{},del:{},days:{}});
+  const read=()=>{try{const m=JSON.parse(localStorage.getItem(KEY));return m?{items:m.items||{},del:m.del||{},days:m.days||{}}:blank()}catch(e){return blank()}};
   const save=m=>{try{localStorage.setItem(KEY,JSON.stringify(m))}catch(e){}};
+  const merge=(a,b)=>{const o={items:{},del:{},days:{...a.days,...b.days}};
+    const ids=new Set([...Object.keys(a.items),...Object.keys(b.items),...Object.keys(a.del),...Object.keys(b.del)]);
+    for(const id of ids){let best=null,bw=-1,gone=false;
+      for(const s of [a,b]){const it=s.items[id],d=s.del[id];
+        if(it&&(it.w||it.t||0)>bw){best=it;bw=it.w||it.t||0;gone=false}
+        if(d&&d>bw){best=null;bw=d;gone=true}}
+      if(gone)o.del[id]=bw;else if(best)o.items[id]=best}
+    return o};
   try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch(e){}
   const get=async f=>{const r=await fetch("data/"+f,{cache:"no-cache"});if(!r.ok)throw new Error(r.status);return r.json()};
-  const marksSubs=[];
-  const marksSnap=()=>{const m=read();return{exists:true,data:()=>m,metadata:{fromCache:false}}};
+  const subs=[];
+  const snap=()=>{const m=read();return{exists:true,data:()=>({items:m.items,days:m.days}),metadata:{fromCache:false}}};
+  const emit=()=>{const s=snap();subs.forEach(f=>f(s))};
+  let inflight=null,again=false,timer=null;
+  function sync(){
+    if(inflight){again=true;return inflight}
+    inflight=(async()=>{try{
+      const r=await fetch(SYNC,{method:"POST",headers:{"Authorization":"Bearer "+TOKEN,"Content-Type":"application/json"},body:JSON.stringify(read()),cache:"no-store"});
+      if(!r.ok)throw new Error(r.status);
+      const remote=await r.json(),local=read(),merged=merge(local,{items:remote.items||{},del:remote.del||{},days:remote.days||{}});
+      save(merged);if(JSON.stringify(merged)!==JSON.stringify(local))emit();
+    }catch(e){}finally{inflight=null;if(again){again=false;sync()}}})();
+    return inflight}
+  const later=()=>{clearTimeout(timer);timer=setTimeout(sync,600)};
+  const ready=Promise.race([sync(),new Promise(r=>setTimeout(r,4000))]);
+  document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")sync()});
+  addEventListener("online",()=>sync());
+  const apply=(m,items,w)=>{for(const[id,v]of Object.entries(items||{})){if(v){m.items[id]={s:v.s,t:v.t,w};delete m.del[id]}else{delete m.items[id];m.del[id]=w}}};
   const db={
     collection:()=>({onSnapshot:(next,err)=>{get("shelf.json").then(j=>next({docs:j.docs.map((d,i)=>({id:String(i),exists:true,data:()=>d})),metadata:{fromCache:false}})).catch(e=>err&&err(e));return()=>{}}}),
     doc:(p)=>p==="meta/main"
       ?{onSnapshot:(next,err)=>{get("meta.json").then(m=>next({exists:true,data:()=>m,metadata:{fromCache:false}})).catch(e=>err&&err(e));return()=>{}}}
-      :{onSnapshot:(next)=>{marksSubs.push(next);setTimeout(()=>next(marksSnap()),0);return()=>{}},
-        update:async(patch)=>{const m=read();if(patch.items)Object.assign(m.items,patch.items);if(patch.days)Object.assign(m.days=m.days||{},patch.days);save(m)},
-        set:async(d)=>save(d)}
+      :{onSnapshot:(next)=>{ready.then(()=>{subs.push(next);next(snap())});return()=>{}},
+        update:async(patch)=>{const m=read(),w=Date.now();apply(m,patch.items,w);if(patch.days)Object.assign(m.days,patch.days);save(m);later()},
+        set:async(d)=>{const m=read(),w=Date.now();apply(m,d.items,w);Object.assign(m.days,d.days||{});save(m);later()}}
   };
   window.claude={use:async(n)=>n==="db"?db:null};
   // Updates: a new sw.js installs in the background; when it takes over, reload once so the new version shows.
